@@ -16,6 +16,12 @@ services:
       HTTP_PORT: "8000"
       UDP_HOST: "0.0.0.0"
       UDP_PORT: "9995"
+      # Small listener receive buffer (kernel doubles the requested value
+      # for accounting): large UDP bursts then reproducibly increment the
+      # socket sk_drops counter used by /api/observations reports. Normal
+      # NetFlow frames are tiny and are drained immediately. Set 0 to keep
+      # the host kernel default (net.core.rmem_default).
+      UDP_RCVBUF_BYTES: "32768"
       # Per-lane defaults (individual lanes can be overridden via PUT /api/lanes/config)
       GAP_TIMEOUT_SECONDS: "2.0"
       MAX_BUFFER_PACKETS: "64"
@@ -52,3 +58,27 @@ services:
       - "9995"
       - --api-base
       - http://netflow-collector:8000
+
+  # One-shot end-to-end observation demo: starts an observation round via the
+  # collector HTTP API, triggers a real loss/seal scenario, calls the
+  # server-side local UDP kernel-overflow probe, then stops the round and
+  # prints the report (per-lane new seals + whole-socket kernel drop delta).
+  #   docker compose --profile demo run --rm observation-demo
+  observation-demo:
+    image: netflow-v9-reconciler:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["demo"]
+    depends_on:
+      - netflow-collector
+    command:
+      - python
+      - scripts/observation_demo.py
+      - --api-base
+      - http://netflow-collector:8000
+      - --overflow-target-host
+      - netflow-collector
+      - --overflow-target-port
+      - "9995"
+      - --require-kernel-delta

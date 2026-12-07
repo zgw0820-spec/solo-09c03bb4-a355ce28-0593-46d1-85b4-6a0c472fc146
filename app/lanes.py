@@ -133,12 +133,17 @@ class Lane:
         clock: Callable[[], float] = time.monotonic,
         list_cap: int = LIST_CAP,
         created_at: Optional[float] = None,
+        seal_callback: Optional[Callable[[Tuple[str, int], Dict[str, Any]], None]] = None,
     ) -> None:
         self.sender_ip = sender_ip
         self.source_id = source_id
         self.config = config
         self._clock = clock
         self.list_cap = list_cap
+        #: Invoked after every real seal episode with ``(lane_key, seal_event)``.
+        #: Used by the online observation service so round accounting is not
+        #: lost when a lane is reset/deleted mid-observation.
+        self.seal_callback = seal_callback
         now = clock() if created_at is None else created_at
         self.created_at = now
         self.last_activity_at = now
@@ -556,6 +561,11 @@ class Lane:
             count=len(sealed_now),
             boundary=self.seal_boundary,
         )
+        if self.seal_callback is not None:
+            try:
+                self.seal_callback(self.key(), dict(event))
+            except Exception:  # noqa: BLE001 - observers must never break sealing
+                log.exception("seal callback failed for lane %s/%s", self.sender_ip, self.source_id)
 
         # Release the entire backlog in order.
         self._advance(now)
@@ -632,6 +642,31 @@ class LaneManager:
         self.datagrams_total = 0
         self.parse_errors_total = 0
         self.events: Deque[Dict[str, Any]] = deque(maxlen=500)
+        #: Fans out every seal episode (including buffer-full early seals and
+        #: timeout seals) to online observation collectors.
+        self.seal_listeners: List[Callable[[Tuple[str, int], Dict[str, Any]], None]] = []
+
+    def add_seal_listener(
+        self, listener: Callable[[Tuple[str, int], Dict[str, Any]], None]
+    ) -> None:
+        self.seal_listeners.append(listener)
+
+    def _notify_seal(self, key: Tuple[str, int], event: Dict[str, Any]) -> None:
+        for listener in list(self.seal_listeners):
+            try:
+                listener(key, event)
+            except Exception:  # noqa: BLE001
+                log.exception("seal listener failed for lane %s", key)
+
+    def _make_lane(self, sender_ip: str, source_id: int, config: LaneConfig) -> Lane:
+        return Lane(
+            sender_ip,
+            source_id,
+            config,
+            clock=self._clock,
+            list_cap=self.list_cap,
+            seal_callback=self._notify_seal,
+        )
 
     @staticmethod
     def key(sender_ip: str, source_id: int) -> Tuple[str, int]:
@@ -645,13 +680,7 @@ class LaneManager:
         if lane is None:
             cfg = LaneConfig(**self.default_config.as_dict())
             cfg.update(**changes)
-            lane = Lane(
-                sender_ip,
-                source_id,
-                cfg,
-                clock=self._clock,
-                list_cap=self.list_cap,
-            )
+            lane = self._make_lane(sender_ip, source_id, cfg)
             self.lanes[self.key(sender_ip, source_id)] = lane
             self.events.append({
                 "at": self._clock(),
@@ -690,12 +719,10 @@ class LaneManager:
 
         lane = self.get_lane(sender_ip, pkt.source_id)
         if lane is None:
-            lane = Lane(
+            lane = self._make_lane(
                 sender_ip,
                 pkt.source_id,
                 LaneConfig(**self.default_config.as_dict()),
-                clock=self._clock,
-                list_cap=self.list_cap,
             )
             self.lanes[self.key(sender_ip, pkt.source_id)] = lane
 

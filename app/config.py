@@ -28,6 +28,11 @@ class Settings:
     http_port: int = _int("HTTP_PORT", 8000)
     udp_host: str = os.getenv("UDP_HOST", "0.0.0.0")
     udp_port: int = _int("UDP_PORT", 9995)
+    #: Optional SO_RCVBUF requested for the UDP listener (bytes). 0 keeps the
+    #: kernel default (net.core.rmem_default). A small value makes kernel
+    #: receive-queue overflow demos reproducible; normal NetFlow frames are
+    #: tiny and are drained immediately.
+    udp_rcvbuf_bytes: int = _int("UDP_RCVBUF_BYTES", 0)
     gap_timeout_seconds: float = _float("GAP_TIMEOUT_SECONDS", 2.0)
     max_buffer_packets: int = _int("MAX_BUFFER_PACKETS", 64)
     buffer_full_policy: str = os.getenv("BUFFER_FULL_POLICY", "seal_early")

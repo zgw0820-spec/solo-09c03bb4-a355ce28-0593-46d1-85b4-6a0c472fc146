@@ -4,11 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 from typing import Optional
 
 from .lanes import LaneManager
 
 log = logging.getLogger("netflow.udp")
+
+
+def create_listener_socket(host: str, port: int, rcvbuf_bytes: int = 0) -> socket.socket:
+    """Create and bind the UDP listener socket.
+
+    The socket is created explicitly so callers (and the observation kernel
+    sampler) can identify the exact listening socket by its inode and so an
+    optional ``SO_RCVBUF`` can be applied before asyncio takes ownership.
+    """
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    except OSError:
+        pass
+    if rcvbuf_bytes and rcvbuf_bytes > 0:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(rcvbuf_bytes))
+            actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+            log.info("UDP listener SO_RCVBUF requested=%s actual=%s",
+                     rcvbuf_bytes, actual)
+        except OSError as exc:
+            log.warning("failed to set SO_RCVBUF=%s: %s", rcvbuf_bytes, exc)
+    sock.setblocking(False)
+    if family == socket.AF_INET6:
+        # Accept both "::" and a literal IPv6 address; a 2-tuple is enough.
+        sock.bind((host, int(port)))
+    else:
+        sock.bind((host, int(port)))
+    return sock
 
 
 class NetFlowUDPProtocol(asyncio.DatagramProtocol):
@@ -41,11 +72,13 @@ class NetFlowUDPProtocol(asyncio.DatagramProtocol):
         log.warning("UDP transport error: %s", exc)
 
 
-async def start_udp(manager: LaneManager, host: str, port: int):
+async def start_udp(manager: LaneManager, host: str, port: int,
+                    rcvbuf_bytes: int = 0):
     loop = asyncio.get_running_loop()
+    sock = create_listener_socket(host, port, rcvbuf_bytes)
     transport, _protocol = await loop.create_datagram_endpoint(
         lambda: NetFlowUDPProtocol(manager),
-        local_addr=(host, port),
+        sock=sock,
     )
     return transport
 

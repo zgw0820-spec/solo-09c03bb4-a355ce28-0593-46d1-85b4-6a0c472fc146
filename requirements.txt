@@ -1,3 +1,6 @@
 fastapi>=0.110,<1.0
 uvicorn>=0.29,<1.0
 pydantic>=2.5,<3
+# Needed by tests/test_observation.py (FastAPI TestClient) and useful for
+# any HTTP-based self-checks; the runtime itself only uses stdlib + fastapi.
+httpx>=0.27,<1.0

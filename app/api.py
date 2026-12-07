@@ -9,15 +9,41 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from . import simulator
+from . import simulator, udp_flood
 from .config import settings
+from .kernel_stats import read_socket_drops
 from .lanes import LaneConfig, LaneManager
+from .observation import (
+    ObservationAlreadyActive,
+    ObservationNotActive,
+    ObservationService,
+)
 from .receiver import start_udp, sweep_loop
 
 log = logging.getLogger("netflow.api")
+
+
+class ObservationStartRequest(BaseModel):
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class ObservationStopRequest(BaseModel):
+    observation_id: Optional[str] = Field(default=None, max_length=64)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class KernelOverflowRequest(BaseModel):
+    target_host: str = "127.0.0.1"
+    target_port: int = Field(default=9995, ge=1, le=65535)
+    datagrams: int = Field(default=2000, ge=1, le=100_000)
+    payload_size: int = Field(default=60_000, ge=64, le=65_507)
+    valid_netflow: bool = True
+    sequence_mode: str = Field(default="fixed", pattern="^(fixed|incrementing)$")
+    source_id: int = Field(default=990_000_001, ge=0, le=0xFFFFFFFF)
+    settle_seconds: float = Field(default=0.6, ge=0.0, le=10.0)
 
 
 class LaneConfigRequest(BaseModel):
@@ -47,21 +73,33 @@ class ScenarioRequest(BaseModel):
     settle_timeout_seconds: float = Field(default=8.0, gt=0.0, le=60.0)
 
 
-def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
+def create_app(manager: Optional[LaneManager] = None,
+               observation_service: Optional[ObservationService] = None) -> FastAPI:
     mgr = manager or LaneManager(default_config=settings.default_lane_config(),
                                 list_cap=settings.list_cap)
+
+    #: Live UDP socket handle, filled in by the lifespan once the listener
+    #: is bound; the observation sampler reads the exact listening socket.
+    runtime: Dict[str, Any] = {"udp_socket": None, "udp_transport": None}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.manager = mgr
-        transport = await start_udp(mgr, settings.udp_host, settings.udp_port)
+        transport = await start_udp(
+            mgr, settings.udp_host, settings.udp_port, settings.udp_rcvbuf_bytes
+        )
+        runtime["udp_transport"] = transport
+        runtime["udp_socket"] = transport.get_extra_info("socket")
+        app.state.udp_transport = transport
+        app.state.udp_socket = runtime["udp_socket"]
         sweep_task = asyncio.create_task(
             sweep_loop(mgr, settings.sweep_interval_seconds),
             name="gap-sweep",
         )
         log.info(
-            "NetFlow v9 reconciler ready: HTTP %s:%s, UDP %s:%s",
+            "NetFlow v9 reconciler ready: HTTP %s:%s, UDP %s:%s (rcvbuf=%s)",
             settings.http_host, settings.http_port, settings.udp_host, settings.udp_port,
+            settings.udp_rcvbuf_bytes or "kernel-default",
         )
         try:
             yield
@@ -72,17 +110,29 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
             transport.close()
+            runtime["udp_socket"] = None
+            runtime["udp_transport"] = None
 
     app = FastAPI(
         title="NetFlow v9 接口流量核对",
         description=(
             "接收真实 NetFlow v9 UDP 报文，按发送方 IP + Source ID 分路，"
-            "按包序去重解码、缺号限时封存、缓存上限策略、接口确认字节查询与样例发送。"
+            "按包序去重解码、缺号限时封存、缓存上限策略、接口确认字节查询与样例发送；"
+            "另提供在线观察轮次 API（起止取样、各路新增封存、监听套接字内核丢包增量）"
+            "与本地 UDP 溢出演示。"
         ),
-        version="1.0.0",
+        version="1.1.0",
         lifespan=lifespan,
     )
     app.state.manager = mgr
+
+    obs = observation_service or ObservationService(
+        mgr,
+        socket_provider=lambda: runtime["udp_socket"],
+        sampler=read_socket_drops,
+    )
+    app.state.observation = obs
+    app.state.runtime = runtime
 
     # ------------------------------------------------------------------
     # basic
@@ -98,6 +148,11 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
             "state": "/api/state",
             "scenarios": "/api/simulate/scenarios",
             "send_scenario": "POST /api/simulate/scenario",
+            "observation_start": "POST /api/observations/start",
+            "observation_stop": "POST /api/observations/stop (idempotent replay of last round)",
+            "observation_active": "GET /api/observations/active",
+            "observation_last": "GET /api/observations/last",
+            "kernel_overflow_demo": "POST /api/demo/kernel-overflow",
         }
 
     @app.get("/api/health", tags=["meta"])
@@ -194,6 +249,108 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
     @app.get("/api/state", tags=["accounting"])
     async def state() -> Dict[str, Any]:
         return mgr.state_snapshot()
+
+    # ------------------------------------------------------------------
+    # online observation rounds (start / stop / inspect / replay)
+    # ------------------------------------------------------------------
+    def _observation_start_response(session) -> Dict[str, Any]:
+        return {"ok": True, "observation": obs.active_view()}
+
+    @app.post("/api/observations/start", tags=["observation"], status_code=201)
+    @app.post("/api/observation/start", tags=["observation"], status_code=201)
+    @app.post("/api/observe/start", tags=["observation"], status_code=201)
+    async def observation_start(req: Optional[ObservationStartRequest] = None) -> Dict[str, Any]:
+        note = req.note if req is not None else None
+        try:
+            session = obs.start(note=note)
+        except ObservationAlreadyActive as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="an observation round is already active; stop it before starting another",
+            ) from exc
+        return _observation_start_response(session)
+
+    @app.post("/api/observations/stop", tags=["observation"])
+    @app.post("/api/observations/end", tags=["observation"])
+    @app.post("/api/observation/stop", tags=["observation"])
+    @app.post("/api/observation/end", tags=["observation"])
+    @app.post("/api/observe/stop", tags=["observation"])
+    @app.post("/api/observe/end", tags=["observation"])
+    async def observation_stop(
+        req: Optional[ObservationStopRequest] = None,
+        response: Response = None,  # type: ignore[assignment]
+    ) -> Dict[str, Any]:
+        try:
+            report, replayed = obs.stop()
+        except ObservationNotActive as exc:
+            raise HTTPException(
+                status_code=404,
+                detail="no observation round has been started and no finished report exists",
+            ) from exc
+        response.headers["X-Observation-Replayed"] = "true" if replayed else "false"
+        response.headers["X-Observation-Id"] = report.get("observation_id", "")
+        return report
+
+    @app.get("/api/observations/active", tags=["observation"])
+    @app.get("/api/observation/active", tags=["observation"])
+    @app.get("/api/observe/active", tags=["observation"])
+    async def observation_active() -> Dict[str, Any]:
+        view = obs.active_view()
+        return view if view is not None else {"active": False, "observation": None}
+
+    @app.get("/api/observations/last", tags=["observation"])
+    @app.get("/api/observation/last", tags=["observation"])
+    @app.get("/api/observe/last", tags=["observation"])
+    async def observation_last() -> Dict[str, Any]:
+        if obs.last_report is None:
+            raise HTTPException(status_code=404, detail="no finished observation report yet")
+        return obs.last_report
+
+    @app.get("/api/observations", tags=["observation"])
+    async def observation_history() -> Dict[str, Any]:
+        return {
+            "active": obs.active_view(),
+            "last_observation_id": obs.last_report.get("observation_id") if obs.last_report else None,
+            "reports": list(obs.history),
+        }
+
+    # ------------------------------------------------------------------
+    # kernel UDP overflow demo (real local UDP sends)
+    # ------------------------------------------------------------------
+    @app.post("/api/demo/kernel-overflow", tags=["observation-demo"])
+    async def demo_kernel_overflow(req: KernelOverflowRequest) -> Dict[str, Any]:
+        """Send a real burst of large UDP datagrams at the collector port.
+
+        Measures the listener socket's whole-socket ``sk_drops`` counter
+        immediately before/after the burst.  Pair this with an observation
+        round: start it, call this endpoint, then stop the round with no
+        further traffic and read ``kernel_drops.drops_delta``.
+        """
+        sock = runtime["udp_socket"]
+        before = read_socket_drops(sock)
+        send_report = await asyncio.to_thread(
+            udp_flood.flood_udp,
+            req.target_host,
+            req.target_port,
+            datagrams=req.datagrams,
+            payload_size=req.payload_size,
+            valid_netflow=req.valid_netflow,
+            sequence_mode=req.sequence_mode,
+            source_id=req.source_id,
+        )
+        if req.settle_seconds:
+            await asyncio.sleep(req.settle_seconds)
+        after = read_socket_drops(sock)
+        from .kernel_stats import build_kernel_report
+
+        kernel = build_kernel_report(before, after)
+        return {
+            "ok": True,
+            "demo": "local_udp_kernel_overflow",
+            "send": send_report,
+            "kernel_drops_around_burst": kernel,
+            "next_step": "POST /api/observations/stop to finalize the round report",
+        }
 
     # ------------------------------------------------------------------
     # real-UDP sample scenarios
